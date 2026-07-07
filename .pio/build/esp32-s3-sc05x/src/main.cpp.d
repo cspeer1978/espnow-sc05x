@@ -1,5 +1,4 @@
-.pio/build/esp32-s3-sc05x/src/sc05x_receiver_main.cpp.o: \
- src/sc05x_receiver_main.cpp \
+.pio/build/esp32-s3-sc05x/src/main.cpp.o: src/main.cpp \
  .pio/libdeps/esp32-s3-sc05x/LovyanGFX/src/LovyanGFX.hpp \
  .pio/libdeps/esp32-s3-sc05x/LovyanGFX/src/lgfx/v1_init.hpp \
  .pio/libdeps/esp32-s3-sc05x/LovyanGFX/src/lgfx/v1/gitTagVersion.h \

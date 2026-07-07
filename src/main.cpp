@@ -126,8 +126,10 @@ static const int     NUM_HOP = sizeof(HOP_CHANNELS)/sizeof(HOP_CHANNELS[0]);
 volatile uint32_t lastRxMs   = 0;
 int      hopIdx    = 0;
 uint32_t lastHopMs = 0;
-static const uint32_t HOP_DWELL_MS    = 1100;  // > sender's 1s idle keepalive
-static const uint32_t LOST_TIMEOUT_MS = 2500;  // silence before we start hopping
+int      lastGoodChannel = 1;        // channel we most recently had Bruce on
+bool     triedLastGood   = false;    // did we already retry it this search?
+static const uint32_t HOP_DWELL_MS    = 350;   // fast sweep; priority ch catches common case
+static const uint32_t LOST_TIMEOUT_MS = 1500;  // start recovering sooner after a gap
 
 static inline void computeScale() {
   float fx = (float)DST_W / srcW;
@@ -141,6 +143,8 @@ static inline int SY(int y){ return gOffY + (int)(y * gScale + 0.5f); }
 static inline int SC(int v){ return (int)(v * gScale + 0.5f); }
 static inline uint16_t rdU16(const uint8_t*b,size_t&p){ uint16_t v=(b[p]<<8)|b[p+1]; p+=2; return v; }
 
+int      curChannel = 1;              // channel the radio is currently parked on
+
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 void onRecv(const esp_now_recv_info_t*, const uint8_t* d, int len) {
 #else
@@ -148,6 +152,7 @@ void onRecv(const uint8_t*, const uint8_t* d, int len) {
 #endif
   if (len < 5 || d[0] != MSG_MIRROR) return;
   lastRxMs = millis();                 // valid frame -> this channel is correct
+  lastGoodChannel = curChannel;        // remember where we found Bruce
   uint8_t seq = d[1], idx = d[2], cnt = d[3];
   const uint8_t* payload = d + 4;
   int plen = len - 4;
@@ -184,8 +189,7 @@ bool replay(const uint8_t* b, size_t n) {
     if (size < 3 || i + size > n) break;
     size_t p = i + 3;
     switch (fn) {
-      case SCREEN_INFO: { srcW = rdU16(b,p); srcH = rdU16(b,p); computeScale(); canvas.fillScreen(TFT_BLACK);
-        static uint32_t _dbg=0; if (millis()-_dbg>3000){ _dbg=millis(); Serial.printf("SCREEN_INFO src=%dx%d border=%d\n", srcW, srcH, (int)haveBorder); } } break;
+      case SCREEN_INFO: { srcW = rdU16(b,p); srcH = rdU16(b,p); computeScale(); canvas.fillScreen(TFT_BLACK); } break;
       case FILLSCREEN: { uint16_t c=rdU16(b,p); canvas.fillScreen(c); } break;
       case DRAWRECT: case FILLRECT: {
         int x=rdU16(b,p),y=rdU16(b,p),w=rdU16(b,p),h=rdU16(b,p); uint16_t c=rdU16(b,p);
@@ -224,6 +228,11 @@ bool replay(const uint8_t* b, size_t n) {
           dX0=x; dY=y; dX1=x1; dColor=c; haveDiv=true; divSeen=true;
         }
       } break;
+      case DRAWPIXEL: {
+        int x=rdU16(b,p),y=rdU16(b,p); uint16_t c=rdU16(b,p);
+        int w = SC(1); if (w < 1) w = 1;
+        canvas.fillRect(SX(x), SY(y), w, w, c);
+      } break;
       case DRAWFASTVLINE: { int x=rdU16(b,p),y=rdU16(b,p),h=rdU16(b,p); uint16_t c=rdU16(b,p); canvas.drawFastVLine(SX(x),SY(y),SC(h),c); } break;
       case DRAWFASTHLINE: { int x=rdU16(b,p),y=rdU16(b,p),w=rdU16(b,p); uint16_t c=rdU16(b,p); canvas.drawFastHLine(SX(x),SY(y),SC(w),c); } break;
       case DRAWARC: {
@@ -258,6 +267,7 @@ bool replay(const uint8_t* b, size_t n) {
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);   // never block on USB-CDC if no host is reading
   delay(800);
   Serial.println("\nSC05_X mirror receiver");
 
@@ -276,9 +286,12 @@ void setup() {
 
   WiFi.mode(WIFI_STA); WiFi.disconnect();
   Serial.print("STA MAC: "); Serial.println(WiFi.macAddress());
+  // Set the initial channel with the safe wrap (promiscuous only momentarily).
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(HOP_CHANNELS[0], WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
+  curChannel = HOP_CHANNELS[0];
+  lastGoodChannel = HOP_CHANNELS[0];
   lastHopMs = millis();
 
   if (esp_now_init()!=ESP_OK){ Serial.println("esp_now_init FAILED"); return; }
@@ -288,19 +301,31 @@ void setup() {
   Serial.printf("ready, channel %u\n", ESPNOW_CHANNEL);
 }
 
+// SAFE channel switch: briefly toggle promiscuous around set_channel so we
+// never call set_channel while promiscuous capture is active under load (that
+// is the deadlock). Keep promiscuous OFF the rest of the time.
+static void safeSetChannel(int ch) {
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+}
+
 void loop() {
-  // Channel auto-follow: if we've heard nothing for a while, hop channels
-  // (priority 1/6/11 first) until the sender's stream turns up again.
+  // Channel auto-follow using the SAFE hop pattern (no deadlock under Wi-Fi load)
   uint32_t now = millis();
-  if (now - lastRxMs > LOST_TIMEOUT_MS && now - lastHopMs > HOP_DWELL_MS) {
-    hopIdx = (hopIdx + 1) % NUM_HOP;
-    esp_wifi_set_channel(HOP_CHANNELS[hopIdx], WIFI_SECOND_CHAN_NONE);
+  bool searching = (now - lastRxMs > LOST_TIMEOUT_MS);
+  if (searching && now - lastHopMs > HOP_DWELL_MS) {
+    if (!triedLastGood) { curChannel = lastGoodChannel; triedLastGood = true; }
+    else { hopIdx = (hopIdx + 1) % NUM_HOP; curChannel = HOP_CHANNELS[hopIdx]; }
+    safeSetChannel(curChannel);
     lastHopMs = now;
   }
+  if (!searching) triedLastGood = false;
 
   if (frameReady) {
     if (replay(workBuf, frameLen)) canvas.pushSprite(0,0);
     frameReady = false;
   }
+
   delay(2);
 }
